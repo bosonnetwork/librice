@@ -87,6 +87,7 @@ struct Request {
     other_preference: u32,
     component_id: usize,
     completed: bool,
+    sent: bool,
 }
 
 #[derive(Debug)]
@@ -131,6 +132,7 @@ impl PendingRequest {
                     other_preference: self.other_preference,
                     component_id: self.component_id,
                     completed: false,
+                    sent: false,
                 }
             }
             Method::Turn(config) => {
@@ -188,6 +190,7 @@ impl PendingRequest {
                     other_preference: self.other_preference,
                     component_id: self.component_id,
                     completed: false,
+                    sent: false,
                 }
             }
         }
@@ -211,8 +214,10 @@ pub struct StunGatherer {
     pending_transmits: VecDeque<Transmit<Data<'static>>>,
     pending_requests: VecDeque<PendingRequest>,
     pending_tcp: VecDeque<PendingTcp>,
+    pending_remove_sockets: VecDeque<(TransportType, SocketAddr, SocketAddr)>,
     tcp_buffers: VecDeque<GatherTcpBuffer>,
     completed: bool,
+    closing: bool,
     rto: Option<RequestRto>,
 }
 
@@ -238,6 +243,13 @@ pub struct GatheredCandidate {
 pub(crate) enum GatherPoll {
     /// Need a socket for the specified 5-tuple network address
     AllocateSocket {
+        component_id: usize,
+        transport: TransportType,
+        local_addr: SocketAddr,
+        remote_addr: SocketAddr,
+    },
+    /// A socket allocated during gathering is no longer needed
+    RemoveSocket {
         component_id: usize,
         transport: TransportType,
         local_addr: SocketAddr,
@@ -391,10 +403,85 @@ impl StunGatherer {
             pending_transmits: Default::default(),
             pending_requests,
             pending_tcp: Default::default(),
+            pending_remove_sockets: Default::default(),
             tcp_buffers: Default::default(),
             completed: false,
+            closing: false,
             rto: None,
         }
+    }
+
+    fn maybe_queue_remove_tcp_socket(&mut self, local_addr: SocketAddr, remote_addr: SocketAddr) {
+        let still_in_use = self.requests.iter().any(|req| {
+            !req.completed
+                && req.protocol.transport() == TransportType::Tcp
+                && req.base_addr == local_addr
+                && req.server == remote_addr
+        });
+        if still_in_use {
+            return;
+        }
+        let tuple = (TransportType::Tcp, local_addr, remote_addr);
+        if !self.pending_remove_sockets.contains(&tuple) {
+            self.pending_remove_sockets.push_back(tuple);
+        }
+    }
+
+    pub(crate) fn close(&mut self) -> Vec<(usize, TurnClient)> {
+        self.closing = true;
+        let mut turn_clients = Vec::new();
+        let mut removed_tcp_sockets = Vec::new();
+        for pending in self.pending_candidates.drain(..) {
+            if let Some(client) = pending.turn_agent {
+                turn_clients.push((pending.candidate.component_id, *client));
+            }
+        }
+        self.pending_transmits.clear();
+        self.pending_requests.clear();
+        self.pending_tcp.clear();
+        let mut idx = 0;
+        while idx < self.requests.len() {
+            if self.requests[idx].completed {
+                idx += 1;
+                continue;
+            }
+            match &self.requests[idx].agent {
+                StunOrTurnClient::Stun(_) => {
+                    let request = self.requests.remove(idx);
+                    if request.protocol.transport() == TransportType::Tcp {
+                        removed_tcp_sockets.push((request.base_addr, request.server));
+                    }
+                }
+                StunOrTurnClient::Turn(client) => {
+                    if !self.requests[idx].sent {
+                        let request = self.requests.remove(idx);
+                        if request.protocol.transport() == TransportType::Tcp {
+                            removed_tcp_sockets.push((request.base_addr, request.server));
+                        }
+                    } else if client.relayed_addresses().next().is_some() {
+                        let request = self.requests.remove(idx);
+                        let component_id = request.component_id;
+                        let StunOrTurnClient::Turn(client) = request.agent else {
+                            unreachable!();
+                        };
+                        turn_clients.push((component_id, *client));
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        for (local_addr, remote_addr) in removed_tcp_sockets {
+            let owned_by_deleting_turn = turn_clients.iter().any(|(_, client)| {
+                client.transport() == TransportType::Tcp
+                    && client.local_addr() == local_addr
+                    && client.remote_addr() == remote_addr
+            });
+            if !owned_by_deleting_turn {
+                self.maybe_queue_remove_tcp_socket(local_addr, remote_addr);
+            }
+        }
+        turn_clients
     }
 
     pub(crate) fn set_request_retransmits(&mut self, rto: RequestRto) {
@@ -418,6 +505,15 @@ impl StunGatherer {
     /// or [`GatherPoll::Complete`] is returned.
     #[tracing::instrument(name = "gatherer_poll", level = "trace", ret, skip(self))]
     pub(crate) fn poll(&mut self, now: Instant) -> GatherPoll {
+        if let Some((transport, local_addr, remote_addr)) = self.pending_remove_sockets.pop_front()
+        {
+            return GatherPoll::RemoveSocket {
+                component_id: self.component_id,
+                transport,
+                local_addr,
+                remote_addr,
+            };
+        }
         let mut lowest_wait = None;
 
         let rto = self.rto.clone();
@@ -558,6 +654,7 @@ impl StunGatherer {
                 other_preference: pending_request.other_preference,
                 component_id: pending_request.component_id,
                 completed: false,
+                sent: false,
                 agent,
             });
         }
@@ -569,7 +666,8 @@ impl StunGatherer {
         }
 
         let mut turn_ret = None;
-        for (idx, request) in self.requests.iter_mut().enumerate() {
+        let mut failed_tcp_sockets = Vec::new();
+        'requests: for (idx, request) in self.requests.iter_mut().enumerate() {
             if request.completed {
                 continue;
             }
@@ -608,7 +706,14 @@ impl StunGatherer {
                                     "failed to create allocation on server {} for family {family}",
                                     request.server
                                 );
-                                request.completed = true;
+                                if !request.completed {
+                                    request.completed = true;
+                                    if self.closing
+                                        && request.protocol.transport() == TransportType::Tcp
+                                    {
+                                        failed_tcp_sockets.push((request.base_addr, request.server));
+                                    }
+                                }
                             }
                             TurnEvent::AllocationCreated(transport, relayed_address) => {
                                 request.completed = true;
@@ -662,14 +767,21 @@ impl StunGatherer {
                                         turn_ret = Some((idx, cand));
                                     }
                                 }
-                                break;
+                                break 'requests;
                             }
                             _ => (),
                         }
                     }
                     match client.poll(now) {
                         TurnPollRet::Closed => {
-                            request.completed = true;
+                            if !request.completed {
+                                request.completed = true;
+                                if self.closing
+                                    && request.protocol.transport() == TransportType::Tcp
+                                {
+                                    failed_tcp_sockets.push((request.base_addr, request.server));
+                                }
+                            }
                         }
                         TurnPollRet::WaitUntil(new_time) => {
                             if let Some(time) = lowest_wait {
@@ -694,6 +806,9 @@ impl StunGatherer {
                 }
             }
         }
+        for (local_addr, remote_addr) in failed_tcp_sockets {
+            self.maybe_queue_remove_tcp_socket(local_addr, remote_addr);
+        }
         if let Some((turn_idx, cand)) = turn_ret {
             let request = self.requests.remove(turn_idx);
             let StunOrTurnClient::Turn(client) = request.agent else {
@@ -704,9 +819,19 @@ impl StunGatherer {
                 turn_agent: Some(client),
             });
         }
+        if let Some((transport, local_addr, remote_addr)) = self.pending_remove_sockets.pop_front()
+        {
+            return GatherPoll::RemoveSocket {
+                component_id: self.component_id,
+                transport,
+                local_addr,
+                remote_addr,
+            };
+        }
         if let Some(lowest_wait) = lowest_wait {
             GatherPoll::WaitUntil(lowest_wait)
-        } else if self.completed {
+        } else if self.completed || self.closing {
+            self.completed = true;
             GatherPoll::Finished
         } else {
             self.completed = true;
@@ -795,6 +920,7 @@ impl StunGatherer {
                 }
                 StunOrTurnClient::Turn(client) => {
                     if let Some(transmit) = client.poll_transmit(now) {
+                        request.sent = true;
                         trace!(
                             "returning {:?} byte {} transmission from {} -> {}",
                             transmit.data.len(),
@@ -1043,6 +1169,13 @@ impl StunGatherer {
         if transport != TransportType::Tcp {
             return;
         };
+        if self.closing {
+            if let Ok(socket_addr) = socket {
+                self.pending_remove_sockets
+                    .push_back((transport, *socket_addr, remote_addr));
+            }
+            return;
+        }
         trace!("{:?}", self.pending_tcp);
         let Some(pending_tcp_idx) = self
             .pending_tcp

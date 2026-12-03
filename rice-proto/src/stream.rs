@@ -640,7 +640,9 @@ impl StreamState {
                     component.gather_state = GatherProgress::Completed;
                     return GatherPoll::Complete(component_id);
                 }
-                GatherPoll::Finished => (),
+                GatherPoll::Finished => {
+                    component.gather_state = GatherProgress::Completed;
+                }
                 other => return other,
             }
         }
@@ -671,6 +673,23 @@ impl StreamState {
             }
         }
         None
+    }
+
+    pub(crate) fn close_gatherers(&mut self) -> Vec<(usize, crate::turn::TurnClient)> {
+        let mut turn_clients = Vec::new();
+        for component in self.components.iter_mut() {
+            let Some(component) = component else {
+                continue;
+            };
+            if component.gather_state != GatherProgress::InProgress {
+                continue;
+            }
+            let Some(gatherer) = component.gatherer.as_mut() else {
+                continue;
+            };
+            turn_clients.extend(gatherer.close());
+        }
+        turn_clients
     }
 
     pub(crate) fn set_request_retransmits(&mut self, rto: RequestRto) {

@@ -161,6 +161,9 @@ impl<'a> ComponentMut<'a> {
         stun_servers: &[(TransportType, SocketAddr)],
         turn_servers: &[(SocketAddr, &TurnConfig)],
     ) -> Result<(), AgentError> {
+        if self.agent.checklistset.is_closed() {
+            return Err(AgentError::ConnectionClosed);
+        }
         let rto = self.agent.rto.clone();
         let stream = self.agent.mut_stream_state(self.stream_id).unwrap();
         let component = stream.mut_component_state(self.component_id).unwrap();

@@ -314,6 +314,13 @@ impl Agent {
     pub fn close(&mut self, now: Instant) {
         info!("closing agent");
         self.checklistset.close(now);
+        for stream in self.streams.iter_mut() {
+            let checklist_id = stream.checklist_id;
+            for (component_id, client) in stream.close_gatherers() {
+                self.checklistset
+                    .delete_turn_client(checklist_id, component_id, client, now);
+            }
+        }
     }
 
     /// The controlling state of this ICE agent.  This value may change throughout the ICE
@@ -400,52 +407,93 @@ impl Agent {
     )]
     pub fn poll(&mut self, now: Instant) -> AgentPoll {
         let mut lowest_wait = None;
+        let closing = self.checklistset.is_closed();
 
         for stream in self.streams.iter_mut() {
             let stream_id = stream.id();
-            match stream.poll_gather(now) {
-                GatherPoll::AllocateSocket {
-                    component_id,
-                    transport,
-                    local_addr,
-                    remote_addr,
-                } => {
-                    return AgentPoll::AllocateSocket(AgentSocket {
-                        stream_id,
+            let checklist_id = stream.checklist_id;
+            loop {
+                match stream.poll_gather(now) {
+                    GatherPoll::AllocateSocket {
                         component_id,
                         transport,
-                        from: local_addr,
-                        to: remote_addr,
-                    });
-                }
-                GatherPoll::WaitUntil(earliest_wait) => {
-                    if let Some(check_wait) = lowest_wait {
-                        if earliest_wait < check_wait {
+                        local_addr,
+                        remote_addr,
+                    } => {
+                        if closing {
+                            continue;
+                        }
+                        return AgentPoll::AllocateSocket(AgentSocket {
+                            stream_id,
+                            component_id,
+                            transport,
+                            from: local_addr,
+                            to: remote_addr,
+                        });
+                    }
+                    GatherPoll::RemoveSocket {
+                        component_id,
+                        transport,
+                        local_addr,
+                        remote_addr,
+                    } => {
+                        return AgentPoll::RemoveSocket(AgentSocket {
+                            stream_id,
+                            component_id,
+                            transport,
+                            from: local_addr,
+                            to: remote_addr,
+                        });
+                    }
+                    GatherPoll::WaitUntil(earliest_wait) => {
+                        if let Some(check_wait) = lowest_wait {
+                            if earliest_wait < check_wait {
+                                lowest_wait = Some(earliest_wait);
+                            }
+                        } else {
                             lowest_wait = Some(earliest_wait);
                         }
-                    } else {
-                        lowest_wait = Some(earliest_wait);
+                        break;
                     }
+                    GatherPoll::NewCandidate(candidate) => {
+                        if closing {
+                            if let Some(turn_client) = candidate.turn_agent {
+                                self.checklistset.delete_turn_client(
+                                    checklist_id,
+                                    candidate.candidate.component_id,
+                                    *turn_client,
+                                    now,
+                                );
+                            }
+                            continue;
+                        }
+                        return AgentPoll::GatheredCandidate(AgentGatheredCandidate {
+                            stream_id,
+                            gathered: candidate,
+                        });
+                    }
+                    GatherPoll::Complete(component_id) => {
+                        if closing {
+                            continue;
+                        }
+                        return AgentPoll::GatheringComplete(AgentGatheringComplete {
+                            stream_id,
+                            component_id,
+                        });
+                    }
+                    GatherPoll::Finished => break,
                 }
-                GatherPoll::NewCandidate(candidate) => {
-                    return AgentPoll::GatheredCandidate(AgentGatheredCandidate {
-                        stream_id,
-                        gathered: candidate,
-                    });
-                }
-                GatherPoll::Complete(component_id) => {
-                    return AgentPoll::GatheringComplete(AgentGatheringComplete {
-                        stream_id,
-                        component_id,
-                    });
-                }
-                GatherPoll::Finished => (),
             }
         }
 
         loop {
             match self.checklistset.poll(now) {
-                CheckListSetPollRet::Closed => return AgentPoll::Closed,
+                CheckListSetPollRet::Closed => {
+                    if let Some(wait) = lowest_wait {
+                        return AgentPoll::WaitUntil(wait);
+                    }
+                    return AgentPoll::Closed;
+                }
                 CheckListSetPollRet::Completed => continue,
                 CheckListSetPollRet::WaitUntil(earliest_wait) => {
                     if let Some(check_wait) = lowest_wait {

@@ -492,6 +492,7 @@ pub struct ConnCheckList {
 #[derive(Debug)]
 struct CheckTurnClient {
     id: StunAgentId,
+    component_id: usize,
     client: TurnClient,
     local_tcp_sockets: Vec<SocketAddr>,
 }
@@ -874,9 +875,9 @@ impl ConnCheckList {
             })
     }
 
-    fn remove_turn_client_by_id(&mut self, id: StunAgentId) -> Option<TurnClient> {
+    fn remove_turn_client_by_id(&mut self, id: StunAgentId) -> Option<CheckTurnClient> {
         if let Some(position) = self.turn_clients.iter().position(|client| id == client.id) {
-            Some(self.turn_clients.remove(position).client)
+            Some(self.turn_clients.remove(position))
         } else {
             None
         }
@@ -969,6 +970,7 @@ impl ConnCheckList {
     )]
     pub fn add_local_gathered_candidate(&mut self, gathered: GatheredCandidate) -> bool {
         let candidate_type = gathered.candidate.candidate_type;
+        let component_id = gathered.candidate.component_id;
         let turn_id = if candidate_type == CandidateType::Relayed {
             Some(StunAgentId::generate())
         } else {
@@ -981,6 +983,7 @@ impl ConnCheckList {
             let client = gathered.turn_agent.unwrap();
             self.turn_clients.push(CheckTurnClient {
                 id: turn_id.unwrap(),
+                component_id,
                 client: *client,
                 local_tcp_sockets: Default::default(),
             });
@@ -2336,9 +2339,6 @@ impl ConnCheckListSet {
         transmit: Transmit<T>,
         turn_client_id: Option<(StunAgentId, SocketAddr)>,
     ) -> HandleRecvReply<T> {
-        if !self.checklists[checklist_i].pending_recv.is_empty() {
-            panic!("Previous data has not been complete handled yet");
-        }
         let (agent_id, checklist_i) = self.checklists[checklist_i]
             .find_agent_for_5tuple(transmit.transport, transmit.to, transmit.from)
             .map(|agent| (agent.0, checklist_i))
@@ -2525,6 +2525,7 @@ impl ConnCheckListSet {
                         transmit,
                         turn_client_id,
                     );
+                    let mut handled = ret.handled;
                     if let Some(data) = ret.data.as_ref() {
                         let checklist = &mut self.checklists[checklist_i];
                         checklist.pending_recv.push_back(PendingRecv {
@@ -2552,6 +2553,7 @@ impl ConnCheckListSet {
                                 transmit,
                                 turn_client_id,
                             );
+                            handled |= ret.handled;
                             if let Some(data) = ret.data.as_ref() {
                                 let checklist = &mut self.checklists[checklist_i];
                                 checklist.pending_recv.push_back(PendingRecv {
@@ -2562,7 +2564,7 @@ impl ConnCheckListSet {
                         }
                     }
                     return HandleRecvReply {
-                        handled: ret.handled,
+                        handled,
                         have_more_data: true,
                         data: None,
                     };
@@ -3316,13 +3318,10 @@ impl ConnCheckListSet {
             }
             let checklist = &mut self.checklists[checklist_i];
             let mut turn_client = checklist.remove_turn_client_by_id(turn_id).unwrap();
-            let _ = turn_client.delete(now);
+            while turn_client.client.poll_event().is_some() {}
+            let _ = turn_client.client.delete(now);
             let checklist = &mut self.checklists[checklist_i];
-            checklist.pending_delete_turn_clients.push(CheckTurnClient {
-                id: turn_id,
-                client: turn_client,
-                local_tcp_sockets: Default::default(),
-            });
+            checklist.pending_delete_turn_clients.push(turn_client);
             // socket remove will occur when the delete reply is received, or on timeout
             return;
         }
@@ -3562,8 +3561,7 @@ impl ConnCheckListSet {
                     } => {
                         return CheckListSetPollRet::RemoveSocket {
                             checklist_id,
-                            // FIXME: hardcoded component
-                            component_id: 1,
+                            component_id: client.component_id,
                             transport: client.client.transport(),
                             local_addr,
                             remote_addr,
@@ -3589,7 +3587,7 @@ impl ConnCheckListSet {
                         pending.turn_connect_id = Some(id);
                         return CheckListSetPollRet::AllocateSocket {
                             checklist_id,
-                            component_id: 1,
+                            component_id: client.component_id,
                             transport: socket.transport,
                             local_addr: socket.from,
                             remote_addr: socket.to,
@@ -3599,9 +3597,12 @@ impl ConnCheckListSet {
             }
             let mut idx = 0;
             while let Some(client) = checklist.pending_delete_turn_clients.get_mut(idx) {
+                while client.client.poll_event().is_some() {}
                 match client.client.poll(now) {
                     TurnPollRet::Closed => {
-                        let client = checklist.pending_delete_turn_clients.remove(idx).client;
+                        let removed = checklist.pending_delete_turn_clients.remove(idx);
+                        let component_id = removed.component_id;
+                        let client = removed.client;
                         let transport = client.transport();
                         if checklist
                             .find_agent_for_5tuple(
@@ -3613,8 +3614,7 @@ impl ConnCheckListSet {
                         {
                             return CheckListSetPollRet::RemoveSocket {
                                 checklist_id,
-                                // FIXME; hardcoded component id
-                                component_id: 1,
+                                component_id,
                                 transport,
                                 local_addr: client.local_addr(),
                                 remote_addr: client.remote_addr(),
@@ -3647,8 +3647,7 @@ impl ConnCheckListSet {
                     } => {
                         return CheckListSetPollRet::RemoveSocket {
                             checklist_id: checklist.checklist_id,
-                            // FIXME: hardcoded component
-                            component_id: 1,
+                            component_id: client.component_id,
                             transport: client.client.transport(),
                             local_addr,
                             remote_addr,
@@ -3683,6 +3682,7 @@ impl ConnCheckListSet {
                         continue;
                     }
                     let conncheck_id = check.conncheck_id;
+                    let check_component_id = check.pair.local.component_id;
                     if let Some(agent_id) = check.agent_id() {
                         if let Some(agent) = checklist.mut_agent_by_id(agent_id) {
                             trace!("polling existing stun request for check {conncheck_id}");
@@ -3726,8 +3726,7 @@ impl ConnCheckListSet {
                                 } => {
                                     return CheckListSetPollRet::RemoveSocket {
                                         checklist_id,
-                                        // FIXME: hardcoded component
-                                        component_id: 1,
+                                        component_id: check_component_id,
                                         transport: client.transport(),
                                         local_addr,
                                         remote_addr,
@@ -4196,12 +4195,37 @@ impl ConnCheckListSet {
             let mut turn_clients = Vec::new();
             core::mem::swap(&mut turn_clients, &mut checklist.turn_clients);
             for mut client in turn_clients {
+                while client.client.poll_event().is_some() {}
                 let _ = client.client.delete(now);
                 checklist.pending_delete_turn_clients.push(client);
             }
             checklist.close();
         }
         self.closed = true;
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub(crate) fn delete_turn_client(
+        &mut self,
+        checklist_id: usize,
+        component_id: usize,
+        mut client: TurnClient,
+        now: Instant,
+    ) {
+        let Some(checklist) = self.mut_list(checklist_id) else {
+            return;
+        };
+        while client.poll_event().is_some() {}
+        let _ = client.delete(now);
+        checklist.pending_delete_turn_clients.push(CheckTurnClient {
+            id: StunAgentId::generate(),
+            component_id,
+            client,
+            local_tcp_sockets: Default::default(),
+        });
     }
 }
 

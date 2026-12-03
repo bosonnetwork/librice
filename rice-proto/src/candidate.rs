@@ -470,7 +470,7 @@ mod parse {
     }
 
     fn is_ice_char(c: char) -> bool {
-        c.is_alphanumeric() || c == '+' || c == '-'
+        c.is_ascii_alphanumeric() || c == '+' || c == '/'
     }
 
     fn skip_spaces(s: &str) -> Result<&str, ParseCandidateError> {
